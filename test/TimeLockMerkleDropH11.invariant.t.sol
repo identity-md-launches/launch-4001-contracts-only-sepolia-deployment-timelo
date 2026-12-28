@@ -22,6 +22,8 @@ contract DropHandler is DropFixture {
     bool public claimedOutsideWindow;
     bool public claimedTwice;
     bool public invalidProofAccepted;
+    bool public emptyProofAccepted;
+    bool public leafAcceptedTwice;
 
     mapping(uint256 index => bool) public ghostClaimed;
     mapping(uint256 index => address) public ghostClaimant;
@@ -77,6 +79,28 @@ contract DropHandler is DropFixture {
         } catch {}
     }
 
+    /// @dev The root (or anything else) with no proof, under any index.
+    function claimWithEmptyProof(uint256 index, bytes32 leaf, bool useRoot) external {
+        vm.warp(currentTime);
+        bytes32[] memory proof = new bytes32[](0);
+        try drop.claim(index, useRoot ? drop.MERKLE_ROOT() : leaf, proof) {
+            emptyProofAccepted = true;
+        } catch {}
+    }
+
+    /// @dev Replays the public (leaf, proof) of an index that was already claimed, under another index.
+    function replayClaimedLeaf(uint256 pick, uint256 index, address replayer) external {
+        vm.warp(currentTime);
+        pick = bound(pick, 0, LEAF_COUNT - 1);
+        if (!ghostClaimed[pick]) return;
+        index = bound(index, LEAF_COUNT, type(uint256).max);
+        bytes32[] memory proof = OddTailMerkle.proof(leaves, pick);
+        vm.prank(replayer);
+        try drop.claim(index, leaves[pick], proof) {
+            leafAcceptedTwice = true;
+        } catch {}
+    }
+
     function fund(uint256 amount) external {
         vm.warp(currentTime);
         amount = bound(amount, 0, 10 ether);
@@ -115,13 +139,15 @@ contract TimeLockMerkleDropH11InvariantTest is DropFixture {
         handler = new DropHandler();
         drop = handler.drop();
         targetContract(address(handler));
-        bytes4[] memory selectors = new bytes4[](6);
+        bytes4[] memory selectors = new bytes4[](8);
         selectors[0] = DropHandler.stepTime.selector;
         selectors[1] = DropHandler.claimValid.selector;
         selectors[2] = DropHandler.claimInvalid.selector;
         selectors[3] = DropHandler.fund.selector;
         selectors[4] = DropHandler.sweepAsOwner.selector;
         selectors[5] = DropHandler.sweepAsStranger.selector;
+        selectors[6] = DropHandler.claimWithEmptyProof.selector;
+        selectors[7] = DropHandler.replayClaimedLeaf.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
 
@@ -137,6 +163,18 @@ contract TimeLockMerkleDropH11InvariantTest is DropFixture {
         assertFalse(handler.claimedOutsideWindow());
         assertFalse(handler.claimedTwice());
         assertFalse(handler.invalidProofAccepted());
+    }
+
+    /// @dev No claim without a sibling, and no leaf recorded twice: the only claims are the handler's own.
+    function invariant_noEmptyProofAndOneClaimPerLeaf() public view {
+        assertFalse(handler.emptyProofAccepted());
+        assertFalse(handler.leafAcceptedTwice());
+        uint256 n = handler.leafCount();
+        for (uint256 i; i < n; ++i) {
+            assertEq(drop.isLeafClaimed(handler.leafAt(i)), handler.ghostClaimed(i));
+        }
+        assertFalse(drop.isLeafClaimed(drop.MERKLE_ROOT()));
+        assertEq(drop.claimedBitmapWord(type(uint256).max >> 8), 0);
     }
 
     function invariant_recordsMatchTheBooks() public view {

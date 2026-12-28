@@ -7,10 +7,11 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// @title TimeLockMerkleDropH11
 /// @notice Hour 11 of 24 of the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf:
 /// "Hour 11 - Odd-Tail Merkle Fold: No Trailing Leaf Ever Duplicated".
-/// @dev A non-token claim vault. A claim moves no value: it records, once per index and only inside the
-/// 24-hour window, that `msg.sender` presented a leaf that proves against `MERKLE_ROOT`. Nothing here can
-/// be paused, upgraded or reconfigured, no token is minted and no fee is taken. The only privileged
-/// action is the owner's sweep of any native ETH the contract holds, and only once the drop has expired.
+/// @dev A non-token claim vault. A claim moves no value: it records, once per index, once per leaf and only
+/// inside the 24-hour window, that `msg.sender` presented a leaf that proves against `MERKLE_ROOT` through a
+/// non-empty proof. Nothing here can be paused, upgraded or reconfigured, no token is minted and no fee is
+/// taken. The only privileged action is the owner's sweep of any native ETH the contract holds, and only
+/// once the drop has expired.
 ///
 /// The leaf is supplied by the caller and is checked with OpenZeppelin's `MerkleProof.verify` exactly as
 /// the drop was specified. The contract does not know how leaves were built, so it cannot tie a leaf to an
@@ -43,6 +44,9 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
 
     mapping(uint256 index => ClaimRecord record) private _records;
 
+    /// @dev Set once a leaf has been recorded, so one (leaf, proof) pair yields at most one claim.
+    mapping(bytes32 leaf => bool used) private _leafClaimed;
+
     /// @notice Emitted once for every claimed index.
     event DropClaimed(
         uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt
@@ -63,8 +67,11 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
     /// @notice This index has already been claimed.
     error AlreadyClaimed();
 
-    /// @notice The leaf does not prove against `MERKLE_ROOT` with the proof given.
+    /// @notice The proof is empty, or the leaf does not prove against `MERKLE_ROOT` with the proof given.
     error InvalidProof();
+
+    /// @notice This leaf has already been recorded under an index; a leaf is accepted once.
+    error LeafAlreadyClaimed();
 
     /// @notice The caller is not the owner.
     error NotOwner();
@@ -86,8 +93,9 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
 
     /// @notice Records a claim of `index` by the caller for a leaf that proves against `MERKLE_ROOT`.
     /// @param index The index to mark claimed. Each index can be claimed once.
-    /// @param leaf The leaf hash, as it appears in the tree.
-    /// @param proof The sibling hashes from the leaf up to the root (sorted-pair keccak256).
+    /// @param leaf The leaf hash, as it appears in the tree. Each leaf can be claimed once.
+    /// @param proof The sibling hashes from the leaf up to the root (sorted-pair keccak256). Never empty:
+    /// with no sibling the "leaf" that verifies is `MERKLE_ROOT` itself, a public constant.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
@@ -97,12 +105,15 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
         uint256 word = _claimedBitmap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
 
+        if (proof.length == 0) revert InvalidProof();
         if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (_leafClaimed[leaf]) revert LeafAlreadyClaimed();
 
         // casting to 'uint64' is safe because inside the window block.timestamp is below EXPIRES_AT
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 claimedAt = uint64(block.timestamp);
         _claimedBitmap[wordIndex] = word | mask;
+        _leafClaimed[leaf] = true;
         _records[index] = ClaimRecord({claimant: msg.sender, claimedAt: claimedAt, leaf: leaf});
 
         emit DropClaimed(DROP_HOUR, index, msg.sender, leaf, claimedAt);
@@ -147,6 +158,11 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
         return _claimedBitmap[index >> 8] & (1 << (index & 0xff)) != 0;
     }
 
+    /// @notice Whether `leaf` has been recorded by a claim, under whichever index.
+    function isLeafClaimed(bytes32 leaf) external view returns (bool) {
+        return _leafClaimed[leaf];
+    }
+
     /// @notice The 256 claim flags of indexes `wordIndex * 256` to `wordIndex * 256 + 255`, lowest bit first.
     function claimedBitmapWord(uint256 wordIndex) external view returns (uint256) {
         return _claimedBitmap[wordIndex];
@@ -159,6 +175,7 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
     }
 
     /// @notice Whether `leaf` proves against `MERKLE_ROOT` with `proof`. Independent of time and of claims.
+    /// @dev Plain `MerkleProof.verify`: unlike `claim`, it answers true for `MERKLE_ROOT` with an empty proof.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) external pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }

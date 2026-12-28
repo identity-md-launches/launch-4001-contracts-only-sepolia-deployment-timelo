@@ -348,8 +348,9 @@ contract TimeLockMerkleDropH11Test is DropFixture {
     }
 
     function testFuzz_claim_randomLeafAndProofNeverPassProductionRoot(bytes32 leaf, bytes32[] memory proof) public {
-        vm.assume(!(proof.length == 0 && leaf == PROD_ROOT));
-        assertFalse(prod.verifyLeaf(leaf, proof));
+        // The plain verifier answers true for exactly one input here, the root with no proof; `claim`
+        // refuses that one too.
+        assertEq(prod.verifyLeaf(leaf, proof), proof.length == 0 && leaf == PROD_ROOT);
         vm.warp(UNLOCK_AT);
         vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
         prod.claim(0, leaf, proof);
@@ -372,7 +373,7 @@ contract TimeLockMerkleDropH11Test is DropFixture {
     }
 
     function testFuzz_claim_anyTreeSizeAnyLeaf(uint256 seed, uint256 n, uint256 pick, uint256 timestamp) public {
-        n = bound(n, 1, 40);
+        n = bound(n, 2, 40); // a one-leaf tree has no non-empty proof, see test_claim_oneLeafTreeIsNotClaimable
         pick = bound(pick, 0, n - 1);
         timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
         (bytes32[] memory l, address[] memory a) = _makeLeaves(n, seed);
@@ -408,6 +409,13 @@ contract TimeLockMerkleDropH11Test is DropFixture {
             for (uint256 i; i < n; ++i) {
                 bytes32[] memory proof = OddTailMerkle.proof(l, i);
                 assertTrue(d.verifyLeaf(l[i], proof));
+                if (n == 1) {
+                    // the only leaf is the root and its proof is empty: verifies, but is not claimable
+                    vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+                    vm.prank(a[i]);
+                    d.claim(i, l[i], proof);
+                    continue;
+                }
                 vm.prank(a[i]);
                 d.claim(i, l[i], proof);
                 _assertRecord(d, i, a[i], l[i], UNLOCK_AT + n);
@@ -444,10 +452,9 @@ contract TimeLockMerkleDropH11Test is DropFixture {
 
     function test_bitmap_packs256IndexesPerWord() public {
         vm.warp(UNLOCK_AT);
-        bytes32[] memory proof = _proof(0);
         uint256[5] memory indexes = [uint256(0), 1, 255, 256, 511];
         for (uint256 i; i < indexes.length; ++i) {
-            drop.claim(indexes[i], leaves[0], proof);
+            drop.claim(indexes[i], leaves[i], _proof(i)); // a leaf is accepted once, so one leaf per index
         }
         assertEq(drop.claimedBitmapWord(0), 1 | (1 << 1) | (1 << 255));
         assertEq(drop.claimedBitmapWord(1), 1 | (1 << 255));
@@ -481,55 +488,229 @@ contract TimeLockMerkleDropH11Test is DropFixture {
         (address c,,) = drop.claimRecord(other);
         assertEq(c, address(0));
 
-        drop.claim(other, leaves[1], proof);
+        drop.claim(other, leaves[2], _proof(2));
         assertTrue(drop.isClaimed(index));
         assertTrue(drop.isClaimed(other));
     }
 
-    // ------------------------------------------------------------------ what a claim does not prove
+    // ------------------------------------------------------------------ claim: empty proofs
 
-    /// @dev Specified behaviour, pinned so nobody mistakes it for an accident: the contract checks the leaf
-    /// against the root and nothing else, so one valid (leaf, proof) pair is accepted for any unclaimed
-    /// index and from any caller. Consumers match `leaf` to the index and claimant off chain (see README).
-    function test_property_leafIsNotBoundToIndexOrCaller() public {
-        vm.warp(UNLOCK_AT);
-        bytes32[] memory proof = _proof(2);
-        vm.prank(stranger);
-        drop.claim(9, leaves[2], proof);
-        _assertRecord(drop, 9, stranger, leaves[2], UNLOCK_AT);
-
-        // The index that leaf was built for is still open to its account.
-        _claimAs(accounts[2], 2);
-        _assertRecord(drop, 2, accounts[2], leaves[2], UNLOCK_AT);
-    }
-
-    /// @dev Also specified behaviour: `MerkleProof.verify` accepts the root itself with an empty proof, and
-    /// any inner node with the rest of its path. This is the one claim that can be made against the
-    /// unmodified production contract without knowing its leaves.
-    function test_property_rootWithEmptyProofVerifiesOnProduction() public {
+    /// @dev `MerkleProof.verify` accepts the root itself with an empty proof. The root is a public constant,
+    /// so `claim` must not: otherwise a caller holding no leaf occupies any index. Runs against the
+    /// unmodified production contract.
+    function test_claim_rootWithEmptyProofIsRefusedOnProduction() public {
         bytes32[] memory empty = new bytes32[](0);
-        assertTrue(prod.verifyLeaf(PROD_ROOT, empty));
+        assertTrue(prod.verifyLeaf(PROD_ROOT, empty), "verifyLeaf stays the plain MerkleProof.verify");
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH11.NotYetUnlocked.selector);
         prod.claim(0, PROD_ROOT, empty);
 
         vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
         vm.prank(stranger);
         prod.claim(0, PROD_ROOT, empty);
-        _assertRecord(prod, 0, stranger, PROD_ROOT, UNLOCK_AT);
 
         vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
         prod.claim(1, PROD_ROOT, empty);
-        vm.expectRevert(TimeLockMerkleDropH11.AlreadyClaimed.selector);
-        prod.claim(1, PROD_ROOT, empty);
+
+        _assertRecord(prod, 0, address(0), bytes32(0), 0);
+        _assertRecord(prod, 1, address(0), bytes32(0), 0);
+        assertEq(prod.claimedBitmapWord(0), 0);
+        assertFalse(prod.isLeafClaimed(PROD_ROOT));
 
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH11.DropExpired.selector);
         prod.claim(2, PROD_ROOT, empty);
     }
 
-    function test_property_innerNodeVerifiesWithShorterProof() public view {
+    function testFuzz_claim_emptyProofNeverOccupiesAnIndex(uint256 index, bytes32 leaf, address caller, uint256 at)
+        public
+    {
+        at = bound(at, UNLOCK_AT, EXPIRES_AT - 1);
+        vm.warp(at);
+        bytes32[] memory empty = new bytes32[](0);
+
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        vm.prank(caller);
+        prod.claim(index, leaf, empty);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        vm.prank(caller);
+        prod.claim(index, PROD_ROOT, empty);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        vm.prank(caller);
+        drop.claim(index, testRoot, empty);
+
+        assertFalse(prod.isClaimed(index));
+        assertFalse(drop.isClaimed(index));
+        assertEq(prod.claimedBitmapWord(index >> 8), 0);
+        assertEq(drop.claimedBitmapWord(index >> 8), 0);
+    }
+
+    /// @dev The cost of refusing empty proofs: a tree of one leaf (leaf == root) cannot be claimed. Such a
+    /// tree authenticates nobody, because its only leaf is the public root.
+    function test_claim_oneLeafTreeIsNotClaimable() public {
+        (bytes32[] memory l, address[] memory a) = _makeLeaves(1, 77);
+        TimeLockMerkleDropH11 d = _deployWithRoot(OddTailMerkle.root(l));
+        assertEq(d.MERKLE_ROOT(), l[0]);
+        bytes32[] memory proof = OddTailMerkle.proof(l, 0);
+        assertEq(proof.length, 0);
+
+        vm.warp(UNLOCK_AT);
+        assertTrue(d.verifyLeaf(l[0], proof));
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        vm.prank(a[0]);
+        d.claim(0, l[0], proof);
+        assertFalse(d.isClaimed(0));
+    }
+
+    /// @dev A two-leaf tree is the smallest claimable one: each proof is the other leaf.
+    function test_claim_twoLeafTreeClaimsBothLeaves() public {
+        (bytes32[] memory l, address[] memory a) = _makeLeaves(2, 78);
+        TimeLockMerkleDropH11 d = _deployWithRoot(OddTailMerkle.root(l));
+        vm.warp(UNLOCK_AT);
+        for (uint256 i; i < 2; ++i) {
+            vm.prank(a[i]);
+            d.claim(i, l[i], OddTailMerkle.proof(l, i));
+            _assertRecord(d, i, a[i], l[i], UNLOCK_AT);
+        }
+    }
+
+    // ------------------------------------------------------------------ claim: one claim per leaf
+
+    function test_isLeafClaimed_tracksTheLeafNotTheIndex() public {
+        vm.warp(UNLOCK_AT);
+        assertFalse(drop.isLeafClaimed(leaves[3]));
+        _claimAs(accounts[3], 3);
+        assertTrue(drop.isLeafClaimed(leaves[3]));
+        assertFalse(drop.isLeafClaimed(leaves[4]));
+        assertFalse(drop.isLeafClaimed(bytes32(0)));
+        vm.warp(EXPIRES_AT + 1 days);
+        assertTrue(drop.isLeafClaimed(leaves[3]), "stays readable after expiry");
+    }
+
+    /// @dev The reported lockout: a (leaf, proof) pair made public by one claim is replayed under another
+    /// account's index. It must be refused, and the rightful account must still be able to claim.
+    function test_claim_usedLeafCannotBeReplayedUnderAnotherIndex() public {
+        vm.warp(UNLOCK_AT);
+        _claimAs(accounts[0], 0);
+        bytes32[] memory seen = _proof(0);
+
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+        vm.prank(stranger);
+        drop.claim(1, leaves[0], seen);
+        _assertRecord(drop, 1, address(0), bytes32(0), 0);
+
+        // not by the original claimant either, and not later in the window
+        vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+        vm.prank(accounts[0]);
+        drop.claim(1, leaves[0], seen);
+
+        _claimAs(accounts[1], 1);
+        _assertRecord(drop, 1, accounts[1], leaves[1], EXPIRES_AT - 1);
+        _assertRecord(drop, 0, accounts[0], leaves[0], UNLOCK_AT);
+        assertEq(drop.claimedBitmapWord(0), 3);
+    }
+
+    function testFuzz_claim_usedLeafIsRefusedUnderEveryOtherIndex(
+        uint256 pick,
+        uint256 index,
+        address replayer,
+        uint256 at
+    ) public {
+        pick = bound(pick, 0, LEAF_COUNT - 1);
+        vm.assume(index != pick);
+        at = bound(at, UNLOCK_AT, EXPIRES_AT - 1);
+        vm.warp(UNLOCK_AT);
+        _claimAs(accounts[pick], pick);
+
+        vm.warp(at);
+        bytes32[] memory proof = _proof(pick);
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+        vm.prank(replayer);
+        drop.claim(index, leaves[pick], proof);
+
+        assertFalse(drop.isClaimed(index));
+        (address c, bytes32 l, uint64 t) = drop.claimRecord(index);
+        assertEq(c, address(0));
+        assertEq(l, bytes32(0));
+        assertEq(uint256(t), 0);
+        assertEq(drop.claimedBitmapWord(pick >> 8), 1 << pick, "only the first claim is recorded");
+    }
+
+    /// @dev One record per leaf of the tree: however many indexes are tried, n leaves give n records.
+    function test_claim_recordsNeverExceedLeaves() public {
+        vm.warp(UNLOCK_AT);
+        uint256 accepted;
+        for (uint256 index; index < 3 * LEAF_COUNT; ++index) {
+            uint256 pick = index % LEAF_COUNT;
+            try drop.claim(index, leaves[pick], _proof(pick)) {
+                ++accepted;
+            } catch (bytes memory reason) {
+                assertEq(bytes4(reason), TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+            }
+        }
+        assertEq(accepted, LEAF_COUNT);
+        assertEq(drop.claimedBitmapWord(0), (1 << LEAF_COUNT) - 1);
+    }
+
+    /// @dev Order of the checks after the time checks: claimed index, then proof, then used leaf.
+    function test_claim_checkOrderIndexThenProofThenLeaf() public {
+        vm.warp(UNLOCK_AT);
+        _claimAs(accounts[0], 0);
+        bytes32[] memory empty = new bytes32[](0);
+
+        // claimed index + used leaf: the index is reported
+        vm.expectRevert(TimeLockMerkleDropH11.AlreadyClaimed.selector);
+        drop.claim(0, leaves[0], _proof(0));
+        // claimed index + empty proof: the index is reported
+        vm.expectRevert(TimeLockMerkleDropH11.AlreadyClaimed.selector);
+        drop.claim(0, testRoot, empty);
+        // free index + used leaf + wrong proof: the proof is reported
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        drop.claim(1, leaves[0], _proof(5));
+        // free index + used leaf + right proof: the leaf is reported
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+        drop.claim(1, leaves[0], _proof(0));
+    }
+
+    /// @dev A refused claim consumes nothing: neither the index nor the leaf.
+    function test_claim_refusedClaimConsumesNeitherIndexNorLeaf() public {
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        drop.claim(4, leaves[4], _proof(9));
+        assertFalse(drop.isLeafClaimed(leaves[4]));
+        assertFalse(drop.isClaimed(4));
+
+        _claimAs(accounts[4], 4);
+        _assertRecord(drop, 4, accounts[4], leaves[4], UNLOCK_AT);
+    }
+
+    // ------------------------------------------------------------------ what a claim still does not prove
+
+    /// @dev Still open, and pinned so nobody mistakes it for closed: the contract takes the leaf as given
+    /// and cannot compute it, so a leaf that has not been claimed yet is accepted under any free index and
+    /// from any caller. Whoever submits a valid pair first is recorded, and the leaf is then spent. Closing
+    /// this needs the tree's leaf encoding, which the brief does not give (see README).
+    function test_property_unclaimedLeafIsNotBoundToIndexOrCaller() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory proof = _proof(2);
+        vm.prank(stranger);
+        drop.claim(9, leaves[2], proof);
+        _assertRecord(drop, 9, stranger, leaves[2], UNLOCK_AT);
+
+        // The leaf is spent: the account it was built for cannot record it again, under any index.
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+        vm.prank(accounts[2]);
+        drop.claim(2, leaves[2], proof);
+        _assertRecord(drop, 2, address(0), bytes32(0), 0);
+    }
+
+    /// @dev Also still open: an inner node of the tree verifies with the rest of its path, so someone who
+    /// knows one (from a published tree or from a proof seen on chain) can record it once.
+    function test_property_innerNodeVerifiesWithShorterProofAndClaimsOnce() public {
         bytes32[] memory full = _proof(0);
         bytes32 inner = OddTailMerkle.hashPair(leaves[0], full[0]);
         bytes32[] memory rest = new bytes32[](full.length - 1);
@@ -537,6 +718,17 @@ contract TimeLockMerkleDropH11Test is DropFixture {
             rest[i] = full[i + 1];
         }
         assertTrue(drop.verifyLeaf(inner, rest));
+
+        vm.warp(UNLOCK_AT);
+        vm.prank(stranger);
+        drop.claim(100, inner, rest);
+        _assertRecord(drop, 100, stranger, inner, UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyClaimed.selector);
+        drop.claim(101, inner, rest);
+
+        // the leaves below that node are untouched
+        _claimAs(accounts[0], 0);
+        _assertRecord(drop, 0, accounts[0], leaves[0], UNLOCK_AT);
     }
 
     // ------------------------------------------------------------------ ETH and the sweep
