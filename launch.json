@@ -6,5 +6,5 @@
       "constructorArgs": []
     }
   ],
-  "notes": "TimeLockMerkleDropH11 (TLMD11) records one Merkle claim per index on Sepolia from 2026-12-31T04:00:00Z inclusive to 2027-01-01T04:00:00Z exclusive. Claims mint no tokens, charge no fees and transfer no ETH. The contract fixes the Merkle root, claim window and launch owner in code. Only that owner can sweep any ETH balance at or after expiry."
+  "notes": "TimeLockMerkleDropH11 (TLMD11) records one Merkle claim per index and per leaf on Sepolia from 2026-12-31T04:00:00Z inclusive to 2027-01-01T04:00:00Z exclusive. A claim needs a non-empty proof against the fixed root. Claims mint no tokens, charge no fees and transfer no ETH. The contract takes no constructor argument: the Merkle root, claim window and launch owner (0x293a101C65A367263141E0F354f1c6fCD190CEf3) are constants in code, and the owner cannot be transferred or renounced. Only that owner can sweep any ETH balance at or after expiry. Nothing can be paused or upgraded."
 }
