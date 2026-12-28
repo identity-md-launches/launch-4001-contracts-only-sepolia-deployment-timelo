@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH11",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH11 (TLMD11) records one Merkle claim per index on Sepolia from 2026-12-31T04:00:00Z inclusive to 2027-01-01T04:00:00Z exclusive. Claims mint no tokens, charge no fees and transfer no ETH. The contract fixes the Merkle root, claim window and launch owner in code. Only that owner can sweep any ETH balance at or after expiry."
+}
